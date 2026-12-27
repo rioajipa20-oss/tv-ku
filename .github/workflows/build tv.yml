@@ -1,0 +1,452 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Tulis app/build.gradle.kts
+        run: |
+          mkdir -p "$(dirname app/build.gradle.kts)"
+          cat > app/build.gradle.kts <<'AKHIR_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.tvku.app"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.tvku.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              val media3 = "1.5.1"
+              implementation("androidx.media3:media3-exoplayer:$media3")
+              implementation("androidx.media3:media3-exoplayer-hls:$media3")
+              implementation("androidx.media3:media3-exoplayer-dash:$media3")
+              implementation("androidx.media3:media3-ui:$media3")
+          }
+          AKHIR_FILE
+      - name: Tulis app/src/main/AndroidManifest.xml
+        run: |
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'AKHIR_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <queries>
+                  <package android:name="com.netflix.mediaclient" />
+              </queries>
+              <application android:label="TvKu" android:usesCleartextTraffic="true" android:icon="@android:drawable/ic_media_play"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".StreamActivity"
+                      android:screenOrientation="sensorLandscape"
+                      android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+                      android:configChanges="orientation|screenSize|keyboardHidden" />
+                  <activity android:name=".PlayerActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden" />
+              </application>
+          </manifest>
+          AKHIR_FILE
+      - name: Tulis app/src/main/java/com/tvku/app/MainActivity.kt
+        run: |
+          mkdir -p "$(dirname app/src/main/java/com/tvku/app/MainActivity.kt)"
+          cat > app/src/main/java/com/tvku/app/MainActivity.kt <<'AKHIR_FILE'
+          package com.tvku.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.os.Bundle
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.*
+          import java.net.URL
+          import kotlin.concurrent.thread
+
+          data class Channel(val name: String, val url: String, val group: String = "Resmi")
+
+          private val defaults = listOf(
+              Channel("YouTube Pilihan", "https://m.youtube.com/watch?v=FrZD_1XSKUg", "Favorit"),
+              Channel("Netflix", "app:com.netflix.mediaclient"),
+              Channel("TVRI Nasional", "https://klik.tvri.go.id/detailchannel/TVRI_CH_00"),
+              Channel("RCTI", "https://www.rctiplus.com/tv/rcti"),
+              Channel("SCTV (cari di Vidio)", "https://www.vidio.com"),
+              Channel("Indosiar (cari di Vidio)", "https://www.vidio.com"),
+              Channel("Trans TV", "https://www.transtv.co.id/live"),
+              Channel("Trans7", "https://www.transtv.co.id/live/trans7"),
+              Channel("tvOne", "https://www.tvonenews.com/live"),
+              Channel("Metro TV", "https://www.metrotvnews.com/live"),
+              Channel("Kompas TV", "https://www.kompas.tv/live"),
+              Channel("CNN Indonesia", "https://www.transtv.co.id/live/cnn"),
+              Channel("CNBC Indonesia", "https://www.transtv.co.id/live/cnbc"),
+          )
+
+          private const val FREE_LIST = "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
+          private val GOLD = Color.rgb(226, 188, 116)
+
+          class MainActivity : Activity() {
+              private val prefs by lazy { getSharedPreferences("iptv", MODE_PRIVATE) }
+              private var playlist = listOf<Channel>()
+              private var shown = listOf<Channel>()
+              private var query = ""
+              private var group = "Semua"
+              private lateinit var grid: GridView
+              private lateinit var chips: LinearLayout
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = Color.rgb(9, 11, 18)
+                  window.navigationBarColor = Color.rgb(9, 11, 18)
+                  actionBar?.hide()
+                  val title = TextView(this).apply {
+                      text = "TvKu"; textSize = 30f; setTextColor(GOLD)
+                      typeface = Typeface.create("serif", Typeface.BOLD)
+                  }
+                  val button = pill("Playlist", false).apply { setOnClickListener { askPlaylist() } }
+                  val bar = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+                      addView(button)
+                  }
+                  val search = EditText(this).apply {
+                      hint = "Cari channel"
+                      isSingleLine = true
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.GRAY)
+                      setPadding(dp(18), dp(12), dp(18), dp(12))
+                      background = shape(Color.rgb(24, 28, 42), 24)
+                      addTextChangedListener(object : TextWatcher {
+                          override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                          override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                          override fun afterTextChanged(s: Editable?) { query = s.toString(); refresh() }
+                      })
+                  }
+                  chips = LinearLayout(this)
+                  val scroll = HorizontalScrollView(this).apply {
+                      isHorizontalScrollBarEnabled = false
+                      setPadding(0, dp(12), 0, dp(12))
+                      addView(chips)
+                  }
+                  grid = GridView(this).apply {
+                      numColumns = GridView.AUTO_FIT
+                      columnWidth = dp(150)
+                      horizontalSpacing = dp(10)
+                      verticalSpacing = dp(10)
+                      setOnItemClickListener { _, _, i, _ -> open(shown[i].url) }
+                  }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      fitsSystemWindows = true
+                      setBackgroundColor(Color.rgb(9, 11, 18))
+                      setPadding(dp(16), dp(12), dp(16), 0)
+                      addView(bar)
+                      addView(search)
+                      addView(scroll)
+                      addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
+                  })
+                  updateGroups()
+                  load(prefs.getString("url", null) ?: FREE_LIST)
+              }
+
+              private fun all() = defaults + playlist
+
+              private fun shape(color: Int, radius: Int) = GradientDrawable().apply {
+                  setColor(color)
+                  cornerRadius = dp(radius).toFloat()
+              }
+
+              private fun pill(label: String, active: Boolean) = TextView(this).apply {
+                  text = label
+                  textSize = 14f
+                  setTextColor(if (active) Color.BLACK else Color.WHITE)
+                  setPadding(dp(16), dp(8), dp(16), dp(8))
+                  background = shape(if (active) GOLD else Color.rgb(30, 35, 52), 20)
+              }
+
+              private fun updateGroups() {
+                  group = "Semua"
+                  drawChips()
+                  refresh()
+              }
+
+              private fun drawChips() {
+                  chips.removeAllViews()
+                  for (name in listOf("Semua") + all().map { it.group }.distinct()) {
+                      val chip = pill(name, name == group)
+                      chip.setOnClickListener { group = name; drawChips(); refresh() }
+                      chips.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+                  }
+              }
+
+              private fun refresh() {
+                  shown = all().filter {
+                      (group == "Semua" || it.group == group) && it.name.contains(query, ignoreCase = true)
+                  }
+                  grid.adapter = object : ArrayAdapter<Channel>(this, 0, shown) {
+                      override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                          val card = convertView as? LinearLayout ?: LinearLayout(context).apply {
+                              orientation = LinearLayout.VERTICAL
+                              gravity = Gravity.CENTER
+                              setPadding(dp(8), dp(8), dp(8), dp(8))
+                              layoutParams = AbsListView.LayoutParams(-1, dp(128))
+                              background = GradientDrawable(
+                                  GradientDrawable.Orientation.TL_BR,
+                                  intArrayOf(Color.rgb(37, 43, 66), Color.rgb(19, 22, 34))
+                              ).apply { cornerRadius = dp(18).toFloat() }
+                              addView(TextView(context).apply {
+                                  gravity = Gravity.CENTER
+                                  textSize = 20f
+                                  setTextColor(Color.BLACK)
+                                  background = shape(GOLD, 26)
+                              }, LinearLayout.LayoutParams(dp(52), dp(52)))
+                              addView(TextView(context).apply {
+                                  gravity = Gravity.CENTER
+                                  textSize = 14f
+                                  maxLines = 2
+                                  setTextColor(Color.WHITE)
+                                  setPadding(0, dp(8), 0, 0)
+                              })
+                          }
+                          val name = shown[position].name
+                          (card.getChildAt(0) as TextView).text = name.take(1).uppercase()
+                          (card.getChildAt(1) as TextView).text = name
+                          return card
+                      }
+                  }
+              }
+
+              private fun open(url: String) {
+                  if (url.startsWith("app:")) {
+                      val app = packageManager.getLaunchIntentForPackage(url.removePrefix("app:"))
+                      if (app != null) startActivity(app)
+                      else Toast.makeText(this, "Aplikasi belum terpasang", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val web = defaults.any { it.url == url }
+                  val target = if (web) PlayerActivity::class.java else StreamActivity::class.java
+                  startActivity(Intent(this, target).putExtra("url", url))
+              }
+
+              private fun askPlaylist() {
+                  val input = EditText(this).apply {
+                      hint = "https://.../playlist.m3u"
+                      setText(prefs.getString("url", FREE_LIST))
+                  }
+                  AlertDialog.Builder(this).setTitle("Alamat playlist M3U").setView(input)
+                      .setPositiveButton("Muat") { _, _ -> load(input.text.toString().trim()) }
+                      .setNegativeButton("Batal", null).show()
+              }
+
+              private fun load(url: String) = thread {
+                  val result = runCatching {
+                      val connection = URL(url).openConnection().apply {
+                          connectTimeout = 15000
+                          readTimeout = 15000
+                      }
+                      parse(connection.getInputStream().bufferedReader().use { it.readText() })
+                  }
+                  runOnUiThread {
+                      val channels = result.getOrNull().orEmpty()
+                      if (channels.isEmpty()) {
+                          Toast.makeText(this, "Playlist gagal dimuat", Toast.LENGTH_LONG).show()
+                      } else {
+                          prefs.edit().putString("url", url).apply()
+                          playlist = channels
+                          updateGroups()
+                      }
+                  }
+              }
+
+              private fun parse(text: String): List<Channel> {
+                  val result = mutableListOf<Channel>()
+                  var name: String? = null
+                  var group = "Lainnya"
+                  val groupRegex = Regex("group-title=\"([^\"]*)\"")
+                  for (line in text.lineSequence().map { it.trim() }) {
+                      if (line.startsWith("#EXTINF")) {
+                          name = line.substringAfterLast(',').trim()
+                          group = groupRegex.find(line)?.groupValues?.get(1)?.ifBlank { null } ?: "Lainnya"
+                      } else if (line.isNotEmpty() && !line.startsWith("#")) {
+                          name?.let { result.add(Channel(it, line, group)) }
+                          name = null
+                      }
+                  }
+                  return result
+              }
+          }
+          AKHIR_FILE
+      - name: Tulis app/src/main/java/com/tvku/app/PlayerActivity.kt
+        run: |
+          mkdir -p "$(dirname app/src/main/java/com/tvku/app/PlayerActivity.kt)"
+          cat > app/src/main/java/com/tvku/app/PlayerActivity.kt <<'AKHIR_FILE'
+          package com.tvku.app
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.os.Bundle
+          import android.view.View
+          import android.view.WindowManager
+          import android.webkit.*
+          import android.widget.FrameLayout
+
+          class PlayerActivity : Activity() {
+              private lateinit var web: WebView
+              private lateinit var root: FrameLayout
+              private var fullView: View? = null
+              private var callback: WebChromeClient.CustomViewCallback? = null
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  root = FrameLayout(this).apply { fitsSystemWindows = true }
+                  web = WebView(this)
+                  root.addView(web)
+                  setContentView(root)
+
+                  web.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                  }
+                  web.webViewClient = object : WebViewClient() {
+                      // Abaikan tautan non-web (intent://, market://, dll.)
+                      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                          request.url.scheme !in listOf("http", "https")
+                  }
+                  web.webChromeClient = object : WebChromeClient() {
+                      override fun onPermissionRequest(request: PermissionRequest) {
+                          // Hanya izinkan pemutaran video ber-DRM
+                          val drm = PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                          if (drm in request.resources) request.grant(arrayOf(drm)) else request.deny()
+                      }
+
+                      override fun onShowCustomView(view: View, cb: CustomViewCallback) {
+                          fullView = view
+                          callback = cb
+                          root.addView(view)
+                          web.visibility = View.GONE
+                      }
+
+                      override fun onHideCustomView() {
+                          fullView?.let { root.removeView(it) }
+                          fullView = null
+                          web.visibility = View.VISIBLE
+                          callback?.onCustomViewHidden()
+                      }
+                  }
+                  web.loadUrl(intent.getStringExtra("url") ?: return finish())
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  when {
+                      fullView != null -> web.webChromeClient?.onHideCustomView()
+                      web.canGoBack() -> web.goBack()
+                      else -> @Suppress("DEPRECATION") super.onBackPressed()
+                  }
+              }
+
+              override fun onPause() { super.onPause(); web.onPause() }
+              override fun onResume() { super.onResume(); web.onResume() }
+              override fun onDestroy() { web.destroy(); super.onDestroy() }
+          }
+          AKHIR_FILE
+      - name: Tulis app/src/main/java/com/tvku/app/StreamActivity.kt
+        run: |
+          mkdir -p "$(dirname app/src/main/java/com/tvku/app/StreamActivity.kt)"
+          cat > app/src/main/java/com/tvku/app/StreamActivity.kt <<'AKHIR_FILE'
+          package com.tvku.app
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.view.WindowManager
+          import android.widget.Toast
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.ui.PlayerView
+
+          class StreamActivity : Activity() {
+              private lateinit var player: ExoPlayer
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  player = ExoPlayer.Builder(this).build()
+                  setContentView(PlayerView(this).also { it.player = player })
+                  player.addListener(object : Player.Listener {
+                      override fun onPlayerError(error: PlaybackException) {
+                          Toast.makeText(this@StreamActivity, "Channel tidak bisa diputar", Toast.LENGTH_LONG).show()
+                      }
+                  })
+                  player.setMediaItem(MediaItem.fromUri(intent.getStringExtra("url") ?: return finish()))
+                  player.prepare()
+              }
+
+              override fun onStart() { super.onStart(); player.play() }
+              override fun onStop() { super.onStop(); player.pause() }
+              override fun onDestroy() { player.release(); super.onDestroy() }
+          }
+          AKHIR_FILE
+      - name: Tulis build.gradle.kts
+        run: |
+          mkdir -p "$(dirname build.gradle.kts)"
+          cat > build.gradle.kts <<'AKHIR_FILE'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          AKHIR_FILE
+      - name: Tulis gradle.properties
+        run: |
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'AKHIR_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          AKHIR_FILE
+      - name: Tulis settings.gradle.kts
+        run: |
+          mkdir -p "$(dirname settings.gradle.kts)"
+          cat > settings.gradle.kts <<'AKHIR_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "TvKu"
+          include(":app")
+          AKHIR_FILE
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TvKu-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
